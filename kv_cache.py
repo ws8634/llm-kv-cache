@@ -1,79 +1,70 @@
-from dataclasses import dataclass, field
-from typing import List, Optional, Tuple
+from typing import List, Tuple
 import torch
 
 
-@dataclass
 class KVCache:
-    past_keys: List[torch.Tensor] = field(default_factory=list)
-    past_values: List[torch.Tensor] = field(default_factory=list)
-    num_layers: int = 0
-    seq_len: int = 0
-    
-    def __init__(self, num_layers: int = 0):
-        self.past_keys = []
-        self.past_values = []
+    def __init__(self, num_layers: int):
         self.num_layers = num_layers
-        self.seq_len = 0
+        self.key_caches: List[torch.Tensor] = [None] * num_layers
+        self.value_caches: List[torch.Tensor] = [None] * num_layers
     
-    def get_past_kv(self, layer_idx: int) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
-        if layer_idx < len(self.past_keys) and self.past_keys[layer_idx] is not None:
-            return (self.past_keys[layer_idx], self.past_values[layer_idx])
-        return None
-    
-    def update(self, present_kvs: List[Tuple[torch.Tensor, torch.Tensor]]):
-        if len(self.past_keys) == 0:
-            self.past_keys = [kv[0] for kv in present_kvs]
-            self.past_values = [kv[1] for kv in present_kvs]
+    def update(self, layer_idx: int, keys: torch.Tensor, values: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        if self.key_caches[layer_idx] is None:
+            self.key_caches[layer_idx] = keys
+            self.value_caches[layer_idx] = values
         else:
-            for i, (k, v) in enumerate(present_kvs):
-                if i < len(self.past_keys):
-                    past_k = self.past_keys[i]
-                    past_v = self.past_values[i]
-                    if past_k is not None:
-                        self.past_keys[i] = k
-                        self.past_values[i] = v
-                    else:
-                        self.past_keys[i] = k
-                        self.past_values[i] = v
-                else:
-                    self.past_keys.append(k)
-                    self.past_values.append(v)
+            self.key_caches[layer_idx] = torch.cat([self.key_caches[layer_idx], keys], dim=2)
+            self.value_caches[layer_idx] = torch.cat([self.value_caches[layer_idx], values], dim=2)
         
-        if present_kvs and len(present_kvs) > 0:
-            self.seq_len = present_kvs[0][0].shape[2]
+        return self.key_caches[layer_idx], self.value_caches[layer_idx]
     
-    def get_seq_len(self) -> int:
-        return self.seq_len
+    def get(self, layer_idx: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        return self.key_caches[layer_idx], self.value_caches[layer_idx]
     
-    def to_list(self) -> List[Optional[Tuple[torch.Tensor, torch.Tensor]]]:
-        result = []
+    def get_past_kvs(self) -> List[Tuple[torch.Tensor, torch.Tensor]]:
+        return [
+            (self.key_caches[i], self.value_caches[i])
+            if self.key_caches[i] is not None else None
+            for i in range(self.num_layers)
+        ]
+    
+    def get_current_length(self) -> int:
         for i in range(self.num_layers):
-            if i < len(self.past_keys):
-                result.append((self.past_keys[i], self.past_values[i]))
-            else:
-                result.append(None)
-        return result
+            if self.key_caches[i] is not None:
+                return self.key_caches[i].shape[2]
+        return 0
+    
+    def reset(self):
+        self.key_caches = [None] * self.num_layers
+        self.value_caches = [None] * self.num_layers
 
 
-def estimate_attention_flops(
+def estimate_flops(
     seq_len: int,
+    num_layers: int,
     num_heads: int,
     head_dim: int,
-    batch_size: int = 1
-) -> int:
-    q_k_projection = 2 * batch_size * seq_len * num_heads * head_dim * head_dim
-    qk_dot = batch_size * num_heads * seq_len * seq_len * head_dim
-    softmax = batch_size * num_heads * seq_len * seq_len
-    v_weight = batch_size * num_heads * seq_len * seq_len * head_dim
-    out_projection = batch_size * seq_len * num_heads * head_dim * head_dim
+    hidden_dim: int,
+    vocab_size: int,
+    is_new_token: bool = False
+) -> float:
+    embed_dim = num_heads * head_dim
     
-    total = q_k_projection + qk_dot + softmax + v_weight + out_projection
-    return total
-
-
-def estimate_kv_cache_attention_flops(
-    current_seq_len: int,
-    full_seq_len: int,
-    num_heads: int,
-    head_dim
+    if is_new_token:
+        qkv_proj_flops = 3 * embed_dim * embed_dim
+        attn_flops = 2 * num_heads * seq_len * head_dim
+        out_proj_flops = embed_dim * embed_dim
+        attn_total = qkv_proj_flops + attn_flops + out_proj_flops
+    else:
+        qkv_proj_flops = 3 * seq_len * embed_dim * embed_dim
+        attn_flops = 2 * num_heads * seq_len * seq_len * head_dim
+        out_proj_flops = seq_len * embed_dim * embed_dim
+        attn_total = qkv_proj_flops + attn_flops + out_proj_flops
+    
+    ffn_flops = 2 * seq_len * embed_dim * hidden_dim
+    
+    lm_head_flops = seq_len * embed_dim * vocab_size
+    
+    total_flops = num_layers * (attn_total + ffn_flops) + lm_head_flops
+    
+    return total_flops
